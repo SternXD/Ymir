@@ -9,9 +9,12 @@
 #include <nlohmann/json.hpp>
 #include <semver.hpp>
 
+#include <algorithm>
+#include <cctype>
 #include <fstream>
 #include <optional>
 #include <regex>
+#include <string_view>
 
 namespace app {
 
@@ -40,6 +43,99 @@ static void from_json(const nlohmann::json &j, UpdateInfoJSON &info) {
     j.at("downloadURL").get_to(info.downloadURL);
     j.at("releaseNotesURL").get_to(info.releaseNotesURL);
     j.at("lastCheckTimestamp").get_to(info.lastCheckTimestamp);
+}
+
+static constexpr std::string_view GetAssetPrefix() {
+#if defined(_WIN32)
+    #if defined(_M_X64) || defined(__x86_64__)
+        #if Ymir_AVX2
+    return "ymir-windows-x86_64-AVX2-";
+        #else
+    return "ymir-windows-x86_64-SSE2-";
+        #endif
+    #elif defined(_M_ARM64) || defined(__aarch64__)
+    return "ymir-windows-ARM64-";
+    #endif
+#elif defined(__linux__)
+    #if defined(_M_X64) || defined(__x86_64__)
+        #if Ymir_AVX2
+    return "ymir-linux-x86_64-AVX2-";
+        #else
+    return "ymir-linux-x86_64-SSE2-";
+        #endif
+    #elif defined(_M_ARM64) || defined(__aarch64__)
+    return "ymir-linux-AArch64-NEON-";
+    #endif
+#elif defined(__APPLE__)
+    #if defined(_M_X64) || defined(__x86_64__)
+    return "ymir-macos-x64-";
+    #elif defined(_M_ARM64) || defined(__aarch64__)
+    return "ymir-macos-arm64-";
+    #endif
+#endif
+    return {};
+}
+
+static std::string FindDownload(const nlohmann::json &release) {
+    constexpr auto prefix = GetAssetPrefix();
+    if (prefix.empty()) {
+        return {};
+    }
+    for (const auto &asset : release.at("assets")) {
+        if (asset.at("name").get<std::string>().starts_with(prefix) && asset.at("state") == "uploaded") {
+            return asset.at("browser_download_url").get<std::string>();
+        }
+    }
+    return {};
+}
+
+static std::optional<UpdateInfo> ParseRollingRelease(const nlohmann::json &release) {
+    if (!release.at("prerelease").get<bool>() || release.at("draft").get<bool>() ||
+        !release.at("tag_name").get<std::string>().starts_with("rolling-")) {
+        return std::nullopt;
+    }
+
+    UpdateInfo info{};
+    info.downloadURL = FindDownload(release);
+    info.releaseNotesURL = release.at("html_url").get<std::string>();
+    if (info.downloadURL.empty() || info.releaseNotesURL.empty()) {
+        return std::nullopt;
+    }
+
+    bool hasVersion = false;
+    bool hasTimestamp = false;
+    const auto &body = release.at("body").get_ref<const std::string &>();
+    auto start = body.cbegin();
+    auto end = body.cend();
+
+    std::smatch match;
+    while (std::regex_search(start, end, match, g_buildPropertyPattern)) {
+        auto key = match[1].str();
+        auto value = match[2].str();
+        std::transform(key.begin(), key.end(), key.begin(), [](unsigned char c) { return std::tolower(c); });
+        if (key == "version-string") {
+            if (value.starts_with("v")) {
+                value = value.substr(1);
+            }
+
+            if (!semver::parse(value, info.version)) {
+                return std::nullopt;
+            }
+            hasVersion = true;
+        } else if (key == "build-timestamp") {
+            if (auto updateTimestamp = util::parse8601(value)) {
+                info.timestamp = *updateTimestamp;
+                hasTimestamp = true;
+            } else {
+                return std::nullopt;
+            }
+        }
+        start = match.suffix().first;
+    }
+    if (!hasVersion || !hasTimestamp) {
+        return std::nullopt;
+    }
+    return info;
 }
 
 UpdateChecker::UpdateChecker() {
@@ -74,9 +170,9 @@ UpdateResult UpdateChecker::Check(ReleaseChannel channel, std::filesystem::path 
         url = "https://api.github.com/repos/ymir-emu/Ymir/releases/latest";
         updateFileName = "stable.json";
         break;
-    case ReleaseChannel::Nightly:
-        url = "https://api.github.com/repos/ymir-emu/Ymir/releases/tags/latest-nightly";
-        updateFileName = "nightly.json";
+    case ReleaseChannel::Rolling:
+        url = "https://api.github.com/repos/ymir-emu/Ymir/releases";
+        updateFileName = "rolling.json";
         break;
     default: return UpdateResult::Failed("Invalid release channel");
     }
@@ -131,16 +227,13 @@ UpdateResult UpdateChecker::Check(ReleaseChannel channel, std::filesystem::path 
 
     // Get version and build info
     std::string body{};
-    CURLcode err = DoRequest(body, url);
-    if (err != CURLE_OK) {
-        return UpdateResult::Failed(fmt::format("Web request failed: {}", curl_easy_strerror(err)));
-    }
-
     try {
-        // Parse response
         UpdateInfo info{};
-        auto res = nlohmann::json::parse(body);
         if (channel == ReleaseChannel::Stable) {
+            if (auto err = DoRequest(body, url); err != CURLE_OK) {
+                return UpdateResult::Failed(fmt::format("Web request failed: {}", curl_easy_strerror(err)));
+            }
+            auto res = nlohmann::json::parse(body);
             if (!res["tag_name"].is_string()) {
                 return UpdateResult::Failed(
                     "Could not retrieve latest stable version information: \"tag_name\" not found in response");
@@ -153,77 +246,40 @@ UpdateResult UpdateChecker::Check(ReleaseChannel channel, std::filesystem::path 
             if (!semver::parse(value, info.version)) {
                 return UpdateResult::Failed(fmt::format("Could not parse {} as semantic version", value));
             }
-        } else { // channel == ReleaseChannel::Nightly
-            if (!res["body"].is_string()) {
-                return UpdateResult::Failed(
-                    "Could not retrieve latest nightly version information: \"body\" not found in response");
-            }
-            auto body = res["body"].get<std::string>();
-            auto start = body.cbegin();
-            auto end = body.cend();
+            info.downloadURL = FindDownload(res);
+            info.releaseNotesURL = res.at("html_url");
+        } else {
+            // Builds don't all finish at the same time.
+            constexpr size_t kPageSize = 10;
+            for (size_t page = 1;; ++page) {
+                auto pageURL = fmt::format("{}?per_page={}&page={}", url, kPageSize, page);
+                if (auto err = DoRequest(body, pageURL.c_str()); err != CURLE_OK) {
+                    return UpdateResult::Failed(fmt::format("Web request failed: {}", curl_easy_strerror(err)));
+                }
+                auto releases = nlohmann::json::parse(body);
+                if (!releases.is_array()) {
+                    return UpdateResult::Failed("Invalid release list");
+                }
 
-            std::smatch match;
-            while (std::regex_search(start, end, match, g_buildPropertyPattern)) {
-                auto key = match[1].str();
-                auto value = match[2].str();
-                std::transform(key.begin(), key.end(), key.begin(), tolower);
-                if (key == "version-string") {
-                    if (value.starts_with("v")) {
-                        value = value.substr(1);
-                    }
-
-                    if (!semver::parse(value, info.version)) {
-                        return UpdateResult::Failed(fmt::format("Could not parse {} as semantic version", value));
-                    }
-                } else if (key == "build-timestamp") {
-                    if (auto updateTimestamp = util::parse8601(value)) {
-                        info.timestamp = *updateTimestamp;
-                    } else {
-                        return UpdateResult::Failed(fmt::format("Could not parse {} as build timestamp", value));
+                // Overlapping runs can publish releases out of order.
+                for (const auto &release : releases) {
+                    try {
+                        if (auto candidate = ParseRollingRelease(release);
+                            candidate && (info.downloadURL.empty() || candidate->timestamp > info.timestamp)) {
+                            info = *candidate;
+                        }
+                    } catch (const nlohmann::json::exception &) {
+                        // Skip releases with bad metadata.
                     }
                 }
-                start = match.suffix().first;
+                if (!info.downloadURL.empty()) {
+                    break;
+                }
+                if (releases.size() < kPageSize) {
+                    return UpdateResult::Failed("No matching rolling release found");
+                }
             }
         }
-
-        // Find matching download
-        std::string assetPrefix = "";
-#if defined(_WIN32)
-    #if defined(_M_X64) || defined(__x86_64__)
-        #if Ymir_AVX2
-        assetPrefix = "ymir-windows-x86_64-AVX2-";
-        #else
-        assetPrefix = "ymir-windows-x86_64-SSE2-";
-        #endif
-    #elif defined(_M_ARM64) || defined(__aarch64__)
-        assetPrefix = "ymir-windows-ARM64-";
-    #endif
-#elif defined(__linux__)
-    #if defined(_M_X64) || defined(__x86_64__)
-        #if Ymir_AVX2
-        assetPrefix = "ymir-linux-x86_64-AVX2-";
-        #else
-        assetPrefix = "ymir-linux-x86_64-SSE2-";
-        #endif
-    #elif defined(_M_ARM64) || defined(__aarch64__)
-        assetPrefix = "ymir-linux-AArch64-NEON-";
-    #endif
-#elif defined(__APPLE__)
-    #if defined(_M_X64) || defined(__x86_64__)
-        assetPrefix = "ymir-macos-x64-";
-    #elif defined(_M_ARM64) || defined(__aarch64__)
-        assetPrefix = "ymir-macos-arm64-";
-    #endif
-#endif
-
-        for (auto &asset : res["assets"]) {
-            auto name = asset["name"].get<std::string>();
-            if (name.starts_with(assetPrefix)) {
-                info.downloadURL = asset["browser_download_url"].get<std::string>();
-                break;
-            }
-        }
-        info.releaseNotesURL = res["html_url"];
 
         // Write update info to cache
         {
