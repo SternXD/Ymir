@@ -21,7 +21,7 @@ permissions:
 
 jobs:
   release:
-    if: github.repository == 'ymir-emu/Ymir' && github.ref == 'refs/heads/main'
+    if: github.repository == 'SternXD/Ymir' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     name: Publish rolling release
     outputs:
@@ -95,6 +95,6 @@ jobs:
     uses: ymir-emu/Ymir/.github/workflows/screenshotter.yaml@main
     name: Trigger screenshotter job
     needs: [build-windows, build-linux, build-macos]
-    if: github.event_name == 'push' || inputs.trigger-screenshotter
+    if: false
     secrets:
       YMIR_SCREENSHOTTER_SECRET: ${{ secrets.YMIR_SCREENSHOTTER_SECRET }}

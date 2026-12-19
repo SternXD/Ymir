@@ -167,11 +167,11 @@ UpdateResult UpdateChecker::Check(ReleaseChannel channel, std::filesystem::path 
     std::filesystem::path updateFileName;
     switch (channel) {
     case ReleaseChannel::Stable:
-        url = "https://api.github.com/repos/ymir-emu/Ymir/releases/latest";
+        url = "https://api.github.com/repos/SternXD/Ymir/releases/latest";
         updateFileName = "stable.json";
         break;
     case ReleaseChannel::Rolling:
-        url = "https://api.github.com/repos/ymir-emu/Ymir/releases";
+        url = "https://api.github.com/repos/SternXD/Ymir/releases";
         updateFileName = "rolling.json";
         break;
     default: return UpdateResult::Failed("Invalid release channel");
